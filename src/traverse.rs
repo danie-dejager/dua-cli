@@ -1,3 +1,4 @@
+use crate::walk::RootEvent;
 use crate::{Throttle, WalkOptions, WalkRoot, crossdev, inodefilter::InodeFilter};
 
 use crossbeam::channel::Receiver;
@@ -12,6 +13,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc::RecvTimeoutError,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -21,6 +23,8 @@ const FLAG_OCCUPIED: u32 = 1 << 0;
 const FLAG_DIRECTORY: u32 = 1 << 1;
 const FLAG_METADATA_IO_ERROR: u32 = 1 << 2;
 const FLAG_ENTRY_COUNT: u32 = 1 << 3;
+const FLAG_WIDE_SIZE: u32 = 1 << 4;
+const FLAG_WIDE_MTIME: u32 = 1 << 5;
 
 /// Stable index of an entry in a [`Tree`].
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -133,15 +137,19 @@ impl std::ops::Deref for Entry<'_> {
 /// Nodes live contiguously in [`Tree::nodes`], while names live once in the
 /// shared `Tree::names` byte arena and are referenced by `name_start` and
 /// `name_len`. Tree links are 32-bit slot indices, and `flags` packs occupancy,
-/// directory, metadata-error, and optional-entry-count state. This keeps a node
-/// at 64 bytes on supported 64-bit targets and avoids both an owned `PathBuf`
-/// and separate `petgraph` edge storage per entry—the main sources of the
-/// traversal's reduced memory footprint. Removed slots reuse `next_sibling` as
-/// a free-list link so their node storage can be recycled.
+/// directory, metadata-error, optional-entry-count and wide-data state. Sizes and
+/// modification times are stored as 64-bit integers, which covers all sizes below
+/// 16 EiB and all times between the years 1677 and 2262. The rare values outside of
+/// that range are kept in `Tree::wide` instead. This keeps a node at 48 bytes on
+/// supported 64-bit targets and avoids both an owned `PathBuf` and separate
+/// `petgraph` edge storage per entry—the main sources of the traversal's reduced
+/// memory footprint. Removed slots reuse `next_sibling` as a free-list link so
+/// their node storage can be recycled.
 #[derive(Clone)]
 struct TreeNode {
-    size: u128,
-    mtime: SystemTime,
+    size: u64,
+    /// Nanoseconds since [`UNIX_EPOCH`], negative for earlier times.
+    mtime: i64,
     entry_count: u64,
     name_start: u32,
     name_len: u32,
@@ -151,46 +159,110 @@ struct TreeNode {
     flags: u32,
 }
 
+/// The parts of a node's metadata that may need more space than the inline fields.
+#[derive(Clone, Copy)]
+struct WideData {
+    size_high: u64,
+    mtime: SystemTime,
+}
+
+/// Return `time` as a signed nanosecond offset from [`UNIX_EPOCH`], or `None`
+/// if the offset doesn't fit in an `i64`.
+///
+/// For a time before the epoch, negate the unsigned distance before narrowing
+/// so that `i64::MIN` fits.
+fn mtime_to_nanos(time: SystemTime) -> Option<i64> {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => i64::try_from(duration.as_nanos()).ok(),
+        Err(err) => {
+            let nanos = i128::try_from(err.duration().as_nanos()).ok()?;
+            i64::try_from(-nanos).ok()
+        }
+    }
+}
+
+/// The inverse of [`mtime_to_nanos()`].
+fn nanos_to_mtime(nanos: i64) -> SystemTime {
+    let duration = Duration::from_nanos(nanos.unsigned_abs());
+    if nanos < 0 {
+        UNIX_EPOCH - duration
+    } else {
+        UNIX_EPOCH + duration
+    }
+}
+
 impl TreeNode {
-    fn new(name_start: u32, name_len: u32, data: EntryData) -> Self {
-        Self {
-            size: data.size,
-            mtime: data.mtime,
-            entry_count: data.entry_count.unwrap_or_default(),
+    /// Create a node, returning the data it couldn't store inline alongside it.
+    fn new(name_start: u32, name_len: u32, data: EntryData) -> (Self, Option<WideData>) {
+        let mut node = Self {
+            size: 0,
+            mtime: 0,
+            entry_count: 0,
             name_start,
             name_len,
             parent: NONE,
             first_child: NONE,
             next_sibling: NONE,
-            flags: FLAG_OCCUPIED
-                | (u32::from(data.is_dir) * FLAG_DIRECTORY)
-                | (u32::from(data.metadata_io_error) * FLAG_METADATA_IO_ERROR)
-                | (u32::from(data.entry_count.is_some()) * FLAG_ENTRY_COUNT),
-        }
+            flags: 0,
+        };
+        let wide = node.set_data(data);
+        (node, wide)
     }
 
     fn is_occupied(&self) -> bool {
         self.flags & FLAG_OCCUPIED != 0
     }
 
-    fn data(&self) -> EntryData {
+    fn is_wide(&self) -> bool {
+        self.flags & (FLAG_WIDE_SIZE | FLAG_WIDE_MTIME) != 0
+    }
+
+    fn has_wide_size(&self) -> bool {
+        self.flags & FLAG_WIDE_SIZE != 0
+    }
+
+    fn size(&self, wide: Option<&WideData>) -> u128 {
+        let low = u128::from(self.size);
+        if self.has_wide_size() {
+            (u128::from(wide.expect("wide size exists").size_high) << 64) | low
+        } else {
+            low
+        }
+    }
+
+    /// Return this node's data, with `wide` being its entry in `Tree::wide` if it is wide.
+    fn data(&self, wide: Option<&WideData>) -> EntryData {
         EntryData {
-            size: self.size,
-            mtime: self.mtime,
+            size: self.size(wide),
+            mtime: if self.flags & FLAG_WIDE_MTIME != 0 {
+                wide.expect("wide timestamp exists").mtime
+            } else {
+                nanos_to_mtime(self.mtime)
+            },
             entry_count: (self.flags & FLAG_ENTRY_COUNT != 0).then_some(self.entry_count),
             metadata_io_error: self.flags & FLAG_METADATA_IO_ERROR != 0,
             is_dir: self.flags & FLAG_DIRECTORY != 0,
         }
     }
 
-    fn set_data(&mut self, data: EntryData) {
-        self.size = data.size;
-        self.mtime = data.mtime;
+    /// Store `data`, returning what has to be kept in `Tree::wide` as it doesn't fit inline.
+    #[must_use]
+    fn set_data(&mut self, data: EntryData) -> Option<WideData> {
+        let size_high = (data.size >> 64) as u64;
+        let mtime = mtime_to_nanos(data.mtime);
+        self.size = data.size as u64;
+        self.mtime = mtime.unwrap_or_default();
         self.entry_count = data.entry_count.unwrap_or_default();
         self.flags = FLAG_OCCUPIED
             | (u32::from(data.is_dir) * FLAG_DIRECTORY)
             | (u32::from(data.metadata_io_error) * FLAG_METADATA_IO_ERROR)
-            | (u32::from(data.entry_count.is_some()) * FLAG_ENTRY_COUNT);
+            | (u32::from(data.entry_count.is_some()) * FLAG_ENTRY_COUNT)
+            | (u32::from(size_high != 0) * FLAG_WIDE_SIZE)
+            | (u32::from(mtime.is_none()) * FLAG_WIDE_MTIME);
+        self.is_wide().then_some(WideData {
+            size_high,
+            mtime: data.mtime,
+        })
     }
 }
 
@@ -201,6 +273,8 @@ pub enum TreeError {
     Allocation(std::collections::TryReserveError),
     /// A name or node index exceeded the tree's `u32` storage limit.
     Capacity,
+    /// An aggregate size or entry count exceeded the metadata's numeric range.
+    MetadataOverflow,
     /// A supplied node index does not exist.
     InvalidIndex,
     /// The child already belongs to another parent.
@@ -214,6 +288,7 @@ impl fmt::Display for TreeError {
         match self {
             Self::Allocation(err) => err.fmt(f),
             Self::Capacity => f.write_str("tree exceeds its u32 storage limit"),
+            Self::MetadataOverflow => f.write_str("tree size or entry count overflowed"),
             Self::InvalidIndex => f.write_str("tree index does not exist"),
             Self::AlreadyAttached => f.write_str("tree node already has a parent"),
             Self::Cycle => f.write_str("tree attachment would create a cycle"),
@@ -240,6 +315,8 @@ pub struct Tree {
     free_head: u32,
     /// Number of occupied nodes, which may be smaller than `nodes.len()` after removals.
     len: usize,
+    /// Overflow metadata, initialized on demand so `Tree::new` can stay const.
+    wide: Option<HashMap<TreeIndex, WideData>>,
 }
 
 impl Default for Tree {
@@ -254,6 +331,7 @@ impl fmt::Debug for Tree {
             .field("nodes", &self.nodes.len())
             .field("names", &self.names.len())
             .field("len", &self.len)
+            .field("wide", &self.wide.as_ref().map_or(0, HashMap::len))
             .finish()
     }
 }
@@ -267,6 +345,7 @@ impl Tree {
             names: Vec::new(),
             free_head: NONE,
             len: 0,
+            wide: None,
         }
     }
 
@@ -330,7 +409,7 @@ impl Tree {
         data: EntryData,
     ) -> Result<TreeIndex, TreeError> {
         let (name_start, name_len) = self.try_append_name(name.as_ref())?;
-        self.try_allocate(TreeNode::new(name_start, name_len, data))
+        self.try_add_node(name_start, name_len, data)
     }
 
     /// Try to add a child to `parent`.
@@ -358,7 +437,7 @@ impl Tree {
             return Err(TreeError::InvalidIndex);
         }
         let (name_start, name_len) = self.try_append_native_name(name)?;
-        let child = self.try_allocate(TreeNode::new(name_start, name_len, data))?;
+        let child = self.try_add_node(name_start, name_len, data)?;
         self.attach(parent, child)?;
         Ok(child)
     }
@@ -413,36 +492,95 @@ impl Tree {
     /// Return an entry view for `index`.
     #[must_use]
     pub fn entry(&self, index: TreeIndex) -> Option<Entry<'_>> {
-        let node = self.node(index)?;
         let name = self.name(index)?;
         Some(Entry {
             name,
-            data: node.data(),
+            data: self.data(index)?,
         })
     }
 
     /// Return a copy of an entry's metadata.
     #[must_use]
     pub fn data(&self, index: TreeIndex) -> Option<EntryData> {
-        self.node(index).map(TreeNode::data)
+        let node = self.node(index)?;
+        let wide = node.is_wide().then(|| self.wide_data(index));
+        Some(node.data(wide))
     }
 
-    /// Replace an entry's metadata, returning `false` if the index is missing.
-    pub fn set_data(&mut self, index: TreeIndex, data: EntryData) -> bool {
-        let Some(node) = self.node_mut(index) else {
-            return false;
+    /// Return an entry's size without reading its timestamp.
+    pub(crate) fn size(&self, index: TreeIndex) -> Option<u128> {
+        let node = self.node(index)?;
+        let wide = node.has_wide_size().then(|| self.wide_data(index));
+        Some(node.size(wide))
+    }
+
+    /// Replace an entry's metadata, returning `Ok(false)` if the index is missing.
+    pub fn try_set_data(&mut self, index: TreeIndex, data: EntryData) -> Result<bool, TreeError> {
+        let Some(node) = self.node(index) else {
+            return Ok(false);
         };
-        node.set_data(data);
-        true
+        let mut node = node.clone();
+        let was_wide = node.is_wide();
+        if let Some(wide) = node.set_data(data) {
+            self.try_insert_wide(index, wide)?;
+        } else if was_wide && let Some(wide) = &mut self.wide {
+            wide.remove(&index);
+        }
+        self.nodes[index.index()] = node;
+        Ok(true)
     }
 
-    /// Mutate an entry's metadata, returning `false` if the index is missing.
-    pub fn update(&mut self, index: TreeIndex, edit: impl FnOnce(&mut EntryData)) -> bool {
+    /// Mutate an entry's metadata, returning `Ok(false)` without calling `edit` if the index is missing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if storage for the updated metadata cannot be allocated.
+    pub fn try_update(
+        &mut self,
+        index: TreeIndex,
+        edit: impl FnOnce(&mut EntryData),
+    ) -> Result<bool, TreeError> {
         let Some(mut data) = self.data(index) else {
-            return false;
+            return Ok(false);
         };
         edit(&mut data);
-        self.set_data(index, data)
+        self.try_set_data(index, data)
+    }
+
+    /// Add `size` and `entry_count` to an entry's metadata, returning `Ok(false)` if the index is
+    /// missing. Update inline sizes directly because this runs for every ancestor of each new entry.
+    pub(crate) fn try_add_size_and_entry_count(
+        &mut self,
+        index: TreeIndex,
+        size: u128,
+        entry_count: u64,
+    ) -> Result<bool, TreeError> {
+        let Some(node) = self.node(index) else {
+            return Ok(false);
+        };
+        // Without an entry count, the stored count is zero.
+        let entry_count = node
+            .entry_count
+            .checked_add(entry_count)
+            .ok_or(TreeError::MetadataOverflow)?;
+        if !node.has_wide_size()
+            && let Some(sum) = u64::try_from(size)
+                .ok()
+                .and_then(|size| node.size.checked_add(size))
+        {
+            let node = &mut self.nodes[index.index()];
+            node.size = sum;
+            node.entry_count = entry_count;
+            node.flags |= FLAG_ENTRY_COUNT;
+            return Ok(true);
+        }
+        let mut data = node.data(node.is_wide().then(|| self.wide_data(index)));
+        data.size = data
+            .size
+            .checked_add(size)
+            .ok_or(TreeError::MetadataOverflow)?;
+        data.entry_count = Some(entry_count);
+        self.try_set_data(index, data)
     }
 
     /// Return an entry's arena-backed name.
@@ -543,6 +681,9 @@ impl Tree {
                 child = self.nodes[child as usize].next_sibling;
             }
             let node = &mut self.nodes[index.index()];
+            if node.is_wide() {
+                self.wide.as_mut().expect("wide data exists").remove(&index);
+            }
             node.flags = 0;
             node.parent = NONE;
             node.first_child = NONE;
@@ -584,29 +725,60 @@ impl Tree {
             .filter(|node| node.is_occupied())
     }
 
-    fn node_mut(&mut self, index: TreeIndex) -> Option<&mut TreeNode> {
-        self.nodes
-            .get_mut(index.index())
-            .filter(|node| node.is_occupied())
+    fn wide_data(&self, index: TreeIndex) -> &WideData {
+        &self.wide.as_ref().expect("wide data exists")[&index]
     }
 
-    fn try_allocate(&mut self, node: TreeNode) -> Result<TreeIndex, TreeError> {
-        let index = if self.free_head == NONE {
+    fn try_insert_wide(&mut self, index: TreeIndex, data: WideData) -> Result<(), TreeError> {
+        let wide = self.wide.get_or_insert_with(HashMap::new);
+        if let Some(existing) = wide.get_mut(&index) {
+            *existing = data;
+        } else {
+            wide.try_reserve(1)?;
+            wide.insert(index, data);
+        }
+        Ok(())
+    }
+
+    fn try_add_node(
+        &mut self,
+        name_start: u32,
+        name_len: u32,
+        data: EntryData,
+    ) -> Result<TreeIndex, TreeError> {
+        let (node, wide) = TreeNode::new(name_start, name_len, data);
+        self.try_allocate(node, wide)
+            .inspect_err(|_| self.names.truncate(name_start as usize))
+    }
+
+    fn try_allocate(
+        &mut self,
+        node: TreeNode,
+        wide: Option<WideData>,
+    ) -> Result<TreeIndex, TreeError> {
+        let append = self.free_head == NONE;
+        let slot = if append {
             let index = u32::try_from(self.nodes.len()).map_err(|_| TreeError::Capacity)?;
             if index == NONE {
                 return Err(TreeError::Capacity);
             }
             self.nodes.try_reserve(1)?;
-            self.nodes.push(node);
             index
         } else {
-            let index = self.free_head;
-            self.free_head = self.nodes[index as usize].next_sibling;
-            self.nodes[index as usize] = node;
-            index
+            self.free_head
         };
+        let index = TreeIndex::from_raw(slot);
+        if let Some(wide) = wide {
+            self.try_insert_wide(index, wide)?;
+        }
+        if append {
+            self.nodes.push(node);
+        } else {
+            self.free_head = self.nodes[index.index()].next_sibling;
+            self.nodes[index.index()] = node;
+        }
         self.len += 1;
-        Ok(TreeIndex::from_raw(index))
+        Ok(index)
     }
 
     fn try_append_name(&mut self, name: &Path) -> Result<(u32, u32), TreeError> {
@@ -811,6 +983,94 @@ pub enum TraversalEvent {
     RootError(Arc<PathBuf>, usize),
     /// Traversal completed.
     Finished,
+    /// Consecutive [`TraversalEvent::Entry`] events, in the order they were discovered.
+    ///
+    /// Entries are sent in batches to avoid paying for channel synchronization once per entry.
+    /// Use [`TraversalEvent::flatten()`] to handle them one by one.
+    Batch(Vec<TraversalEvent>),
+    /// An owned worker batch with context shared by every entry.
+    EntryBatch {
+        /// Entries and errors produced by the worker, in traversal order.
+        entries: Vec<Result<crate::walk::Entry, crate::walk::Error>>,
+        /// The path of the input root.
+        root_path: Arc<PathBuf>,
+        /// The input root's device ID.
+        device_id: u64,
+        /// The root's index in the original input list.
+        root_idx: usize,
+    },
+}
+
+#[derive(Default)]
+struct AncestorUpdates {
+    parent: Option<TreeIndex>,
+    bytes: u128,
+    entries: u64,
+}
+
+impl AncestorUpdates {
+    fn add(
+        &mut self,
+        tree: &mut Tree,
+        parent: TreeIndex,
+        bytes: u128,
+        entries: u64,
+    ) -> Result<(), TreeError> {
+        if self.parent.is_some_and(|previous| previous != parent) {
+            self.flush(tree)?;
+        }
+        let bytes = self
+            .bytes
+            .checked_add(bytes)
+            .ok_or(TreeError::MetadataOverflow)?;
+        let entries = self
+            .entries
+            .checked_add(entries)
+            .ok_or(TreeError::MetadataOverflow)?;
+        self.parent = Some(parent);
+        self.bytes = bytes;
+        self.entries = entries;
+        Ok(())
+    }
+
+    fn flush(&mut self, tree: &mut Tree) -> Result<(), TreeError> {
+        let Self {
+            parent,
+            bytes,
+            entries,
+        } = std::mem::take(self);
+        let mut ancestor = parent;
+        while let Some(index) = ancestor {
+            ancestor = tree.parent(index);
+            tree.try_add_size_and_entry_count(index, bytes, entries)?;
+        }
+        Ok(())
+    }
+}
+
+impl TraversalEvent {
+    /// Yield each entry in a batch, or yield this event by itself.
+    pub fn flatten(self) -> impl Iterator<Item = TraversalEvent> {
+        use itertools::Either::{Left, Right};
+
+        match self {
+            Self::Batch(events) => Left(Left(events.into_iter())),
+            Self::EntryBatch {
+                entries,
+                root_path,
+                device_id,
+                root_idx,
+            } => Right(entries.into_iter().map(move |entry| {
+                Self::Entry(
+                    entry.map(TraversalEntry),
+                    Arc::clone(&root_path),
+                    device_id,
+                    root_idx,
+                )
+            })),
+            event => Left(Right(std::iter::once(event))),
+        }
+    }
 }
 
 /// An in-progress traversal which exposes newly obtained entries
@@ -1055,7 +1315,7 @@ impl BackgroundTraversal {
         preexisting_nodes: HashMap<PathBuf, (TreeIndex, bool)>,
     ) -> anyhow::Result<BackgroundTraversal> {
         let num_roots = input.len();
-        let (entry_tx, entry_rx) = crossbeam::channel::bounded(100);
+        let (entry_tx, entry_rx) = crossbeam::channel::bounded(4);
         let pattern_roots = pattern_roots.map(<[PathBuf]>::to_owned);
         std::thread::Builder::new()
             .name("dua-fs-walk-dispatcher".to_string())
@@ -1105,29 +1365,59 @@ impl BackgroundTraversal {
                         root_paths.push(Arc::new(root_path));
                     }
 
-                    for (root, event) in walk_options.iter_from_paths(
+                    let send_batch = Arc::new({
+                        let entry_tx = entry_tx.clone();
+                        move |root: usize, entries| {
+                            entry_tx
+                                .send(TraversalEvent::EntryBatch {
+                                    entries,
+                                    root_path: Arc::clone(&root_paths[root]),
+                                    device_id: device_ids[root],
+                                    root_idx: root_indices[root],
+                                })
+                                .is_ok()
+                        }
+                    });
+                    let cancelled = Arc::new(AtomicBool::new(false));
+                    let mut walk = walk_options.visit_from_paths(
                         walk_roots,
                         skip_root,
                         crate::walk::Order::ParentFirst,
-                    ) {
-                        let crate::walk::RootEvent::Entry(entry) = event else {
-                            continue;
-                        };
-                        if entry_tx
-                            .send(TraversalEvent::Entry(
-                                entry.map(TraversalEntry),
-                                Arc::clone(&root_paths[root]),
-                                device_ids[root],
-                                root_indices[root],
-                            ))
-                            .is_err()
                         {
-                            // The channel is closed, this means the user has
-                            // requested to quit the app. Abort the walking.
-                            return;
+                            let send_batch = Arc::clone(&send_batch);
+                            let cancelled = Arc::clone(&cancelled);
+                            move |_, root, entries| {
+                                if !cancelled.load(Ordering::Relaxed) && !send_batch(root, entries)
+                                {
+                                    cancelled.store(true, Ordering::Relaxed);
+                                }
+                            }
+                        },
+                    );
+                    while !cancelled.load(Ordering::Relaxed) {
+                        match walk.recv(Some(Duration::from_millis(100))) {
+                            Ok(None) => break,
+                            Ok(Some((_, RootEvent::Finished))) | Err(RecvTimeoutError::Timeout) => {
+                            }
+                            Ok(Some((root, RootEvent::WorkerFailed(error)))) => {
+                                if !send_batch(root, vec![Err(error)]) {
+                                    return;
+                                }
+                            }
+                            Ok(Some((_, RootEvent::Entries(_)))) => {
+                                unreachable!("visitor consumes entry batches")
+                            }
+                            Err(error) => {
+                                log::error!("Filesystem worker channel stopped: {error}");
+                                return;
+                            }
                         }
                     }
-                    if entry_tx.send(TraversalEvent::Finished).is_err() {
+                    // Active visits can still be publishing batches after a worker failure.
+                    drop(walk);
+                    if !cancelled.load(Ordering::Relaxed)
+                        && entry_tx.send(TraversalEvent::Finished).is_err()
+                    {
                         log::error!("Failed to send TraversalEvents::Finished event");
                     }
                 }
@@ -1170,40 +1460,35 @@ impl BackgroundTraversal {
         traversal: &mut Traversal,
         root_idx: usize,
         root_path: &Path,
-    ) {
+    ) -> Result<(), TreeError> {
         if self.skip_root {
-            return;
+            return Ok(());
         }
         // Entry errors carry no descendant path, so report them on the corresponding root.
         if let Some(root) = self.root_nodes[root_idx] {
             traversal
                 .tree
-                .update(root, |entry| entry.metadata_io_error = true);
-            return;
+                .try_update(root, |entry| entry.metadata_io_error = true)?;
+            return Ok(());
         }
         let name = if self.use_root_path {
-            root_path.to_owned()
-        } else {
             root_path
-                .file_name()
-                .unwrap_or(root_path.as_os_str())
-                .into()
+        } else {
+            Path::new(root_path.file_name().unwrap_or(root_path.as_os_str()))
         };
-        let node = traversal.tree.add_child(
-            self.integration_root(root_idx),
+        let parent = self.integration_root(root_idx);
+        let node = traversal.tree.try_add_child(
+            parent,
             name,
             EntryData {
                 metadata_io_error: true,
                 is_dir: true,
                 ..EntryData::default()
             },
-        );
-        traversal
-            .tree
-            .update(self.integration_root(root_idx), |entry| {
-                *entry.entry_count.get_or_insert(0) += 1;
-            });
+        )?;
+        traversal.tree.try_add_size_and_entry_count(parent, 0, 1)?;
         self.root_nodes[root_idx] = Some(node);
+        Ok(())
     }
 
     fn set_directory_node(&mut self, directory_id: usize, node: TreeIndex) {
@@ -1223,7 +1508,7 @@ impl BackgroundTraversal {
         &mut self,
         traversal: &mut Traversal,
         entries: Vec<(TreeIndex, crate::walk::Entry, u128)>,
-    ) {
+    ) -> Result<(), TreeError> {
         for (node, entry, original_size) in entries {
             let metadata = entry
                 .metadata
@@ -1243,25 +1528,25 @@ impl BackgroundTraversal {
             };
             let removed_bytes = original_size - size;
             let removed_entry = u64::from(!counted && !entry.file_type.is_dir());
-            traversal.tree.update(node, |data| {
+            traversal.tree.try_update(node, |data| {
                 data.size -= removed_bytes;
                 if removed_entry != 0 {
                     data.entry_count = Some(0);
                 }
-            });
+            })?;
             let mut ancestor = traversal.tree.parent(node);
             while let Some(index) = ancestor {
-                traversal.tree.update(index, |data| {
+                traversal.tree.try_update(index, |data| {
                     data.size -= removed_bytes;
                     *data.entry_count.get_or_insert(0) -= removed_entry;
-                });
+                })?;
                 ancestor = traversal.tree.parent(index);
             }
         }
+        Ok(())
     }
 
-    /// Integrate `event` into traversal `t` so its information is represented by it.
-    /// This builds the traversal tree from a directory-walk.
+    /// Integrate a directory-walk `event` into the traversal tree.
     ///
     /// Returns
     /// * `Some(true)` if the traversal is finished
@@ -1270,26 +1555,22 @@ impl BackgroundTraversal {
     ///
     /// # Panics
     ///
-    /// Panics if a child entry arrives before its parent, violating the parent-first traversal
-    /// invariant.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "event integration keeps tree updates atomic"
-    )]
+    /// Panics if the event stream violates traversal invariants, such as emitting a child before
+    /// its parent.
     pub fn integrate_traversal_event(
         &mut self,
         traversal: &mut Traversal,
         event: TraversalEvent,
-    ) -> Option<bool> {
+    ) -> Result<Option<bool>, TreeError> {
         match event {
             TraversalEvent::DiscoveryProgress { entries, io_errors } => {
                 self.stats.entries_traversed += entries;
                 self.stats.io_errors += io_errors;
-                return self
+                return Ok(self
                     .throttle
                     .as_ref()
                     .is_some_and(|t| t.can_update())
-                    .then_some(false);
+                    .then_some(false));
             }
             TraversalEvent::CandidateStarted(candidate_index, search_root) => {
                 if self.clean_stages.is_empty() {
@@ -1297,7 +1578,7 @@ impl BackgroundTraversal {
                 }
                 self.root_nodes
                     .resize(self.root_nodes.len().max(candidate_index + 1), None);
-                let staging_root = traversal.tree.add_root("", EntryData::default());
+                let staging_root = traversal.tree.try_add_root("", EntryData::default())?;
                 assert!(
                     self.clean_stages
                         .insert(
@@ -1319,223 +1600,286 @@ impl BackgroundTraversal {
                     .expect("candidate has started");
                 let candidate = self.root_nodes[candidate_index];
                 if let Some(candidate) = candidate.filter(|_| accepted && stage.valid) {
-                    self.commit_clean_inodes(traversal, stage.deferred_inodes);
+                    self.commit_clean_inodes(traversal, stage.deferred_inodes)?;
                     traversal.clean_search_roots.insert(
                         traversal
                             .tree
                             .name(candidate)
-                            .expect("staged root exists")
+                            .ok_or(TreeError::InvalidIndex)?
                             .into_owned(),
                         stage.search_root,
                     );
                     traversal.tree.detach(candidate);
-                    traversal
+                    traversal.tree.attach(traversal.root_index, candidate)?;
+                    let data = traversal
                         .tree
-                        .attach(traversal.root_index, candidate)
-                        .expect("staged root is detached");
-                    let data = traversal.tree.data(candidate).expect("staged root exists");
-                    traversal.tree.update(traversal.root_index, |root| {
-                        root.size += data.size;
-                        *root.entry_count.get_or_insert(0) += data.entry_count.unwrap_or(0);
-                    });
+                        .data(candidate)
+                        .ok_or(TreeError::InvalidIndex)?;
+                    traversal.tree.try_add_size_and_entry_count(
+                        traversal.root_index,
+                        data.size,
+                        data.entry_count.unwrap_or(0),
+                    )?;
                 } else {
                     self.root_nodes[candidate_index] = None;
                 }
                 traversal.tree.remove_subtree(stage.staging_root);
-                return Some(false);
+                return Ok(Some(false));
             }
             TraversalEvent::Entry(entry, root_path, device_id, root_idx) => {
-                self.stats.entries_traversed += 1;
-                let is_clean = self.clean_stages.contains_key(&root_idx);
-                let mut data = EntryData::default();
-                let Ok(TraversalEntry(entry)) = entry else {
-                    if let Some(stage) = self.clean_stages.get_mut(&root_idx) {
-                        stage.valid = false;
-                    }
-                    self.stats.io_errors += 1;
-                    self.record_error_on_root(traversal, root_idx, &root_path);
-                    return self
-                        .throttle
-                        .as_ref()
-                        .is_some_and(|t| t.can_update())
-                        .then_some(false);
-                };
-                let walk_depth = entry.depth;
-                let name = if !self.skip_root && walk_depth == 0 && self.use_root_path {
-                    root_path.as_path()
-                } else {
-                    Path::new(&entry.file_name)
-                };
-
-                let mut file_size = 0u128;
-                let mut mtime: SystemTime = UNIX_EPOCH;
-                let mut has_mtime = false;
-                data.is_dir = entry.file_type.is_dir();
-                if let Some(Ok(m)) = &entry.metadata {
-                    if self.walk_options.count_hard_links
-                        || (is_clean || self.inodes.add(&entry, m))
-                            && (self.walk_options.cross_filesystems
-                                || crossdev::is_same_device(device_id, m))
-                    {
-                        if self.walk_options.apparent_size {
-                            file_size = u128::from(m.len());
-                        } else {
-                            file_size = u128::from(
-                                size_on_disk(
-                                    &entry.parent_path,
-                                    name,
-                                    m,
-                                    data.is_dir,
-                                    &self.walk_options,
-                                    (!is_clean).then_some(&mut self.inodes),
-                                )
-                                .unwrap_or_else(|_| {
-                                    self.stats.io_errors += 1;
-                                    data.metadata_io_error = true;
-                                    0
-                                }),
-                            );
-                        }
-                    } else {
-                        data.entry_count = Some(0);
-                    }
-
-                    if let Ok(modified) = m.modified() {
-                        mtime = modified;
-                        has_mtime = true;
-                    } else {
-                        self.stats.io_errors += 1;
-                        data.metadata_io_error = true;
-                    }
-                } else {
-                    self.stats.io_errors += 1;
-                    data.metadata_io_error = true;
-                }
-
-                data.mtime = mtime;
-                data.size = file_size;
-                if data.metadata_io_error
-                    && let Some(stage) = self.clean_stages.get_mut(&root_idx)
-                {
-                    stage.valid = false;
-                }
-                if data.is_dir {
-                    data.entry_count = Some(1);
-                }
-                let entry_count = u64::from(data.is_dir || data.entry_count != Some(0));
-                let preexisting = if self.preexisting_nodes.is_empty() {
-                    None
-                } else {
-                    self.preexisting_nodes.remove(&entry.path())
-                };
-                if let Some((index, needs_metadata)) = preexisting {
-                    if let Some(directory_id) = entry.directory_id {
-                        self.set_directory_node(directory_id.index(), index);
-                    }
-                    if needs_metadata {
-                        traversal.tree.update(index, |existing| {
-                            existing.size += file_size;
-                            *existing.entry_count.get_or_insert(0) += entry_count;
-                            if has_mtime {
-                                existing.mtime = data.mtime;
-                            }
-                            existing.metadata_io_error |= data.metadata_io_error;
-                            existing.is_dir = data.is_dir;
-                        });
-
-                        let mut ancestor = traversal.tree.parent(index);
-                        while let Some(ancestor_index) = ancestor {
-                            ancestor = traversal.tree.parent(ancestor_index);
-                            traversal.tree.update(ancestor_index, |entry| {
-                                entry.size += file_size;
-                                *entry.entry_count.get_or_insert(0) += entry_count;
-                            });
-                        }
-                    }
-                    return self
-                        .throttle
-                        .as_ref()
-                        .is_some_and(|t| t.can_update())
-                        .then_some(false);
-                }
-                let retain_entry = self.retained_depth.is_none_or(|depth| walk_depth <= depth);
-
-                let parent_index = if walk_depth == 0 {
-                    self.integration_root(root_idx)
-                } else {
-                    let parent_id = entry
-                        .parent_directory_id
-                        .expect("non-root entries have a parent directory identifier");
-                    if self.skip_root && walk_depth == 1 {
-                        self.set_directory_node(parent_id.index(), self.root_idx);
-                    }
-                    self.nodes_by_directory
-                        .get(parent_id.index())
-                        .copied()
-                        .flatten()
-                        .expect("parent entries are emitted before their children")
-                };
-                let mut retained_node = None;
-                if retain_entry {
-                    let entry_index = traversal.tree.add_child(parent_index, name, data);
-                    retained_node = Some(entry_index);
-                    if walk_depth == 0 {
-                        self.root_nodes[root_idx] = Some(entry_index);
+                return self.integrate_entries(
+                    traversal,
+                    std::iter::once(entry),
+                    &root_path,
+                    device_id,
+                    root_idx,
+                );
+            }
+            TraversalEvent::EntryBatch {
+                entries,
+                root_path,
+                device_id,
+                root_idx,
+            } => {
+                return self.integrate_entries(
+                    traversal,
+                    entries.into_iter().map(|entry| entry.map(TraversalEntry)),
+                    &root_path,
+                    device_id,
+                    root_idx,
+                );
+            }
+            TraversalEvent::Batch(events) => {
+                let mut result = None;
+                for event in events {
+                    if let Some(is_finished) = self.integrate_traversal_event(traversal, event)? {
+                        result = Some(result.unwrap_or(false) || is_finished);
                     }
                 }
-                if let Some(directory_id) = entry.directory_id {
-                    self.set_directory_node(
-                        directory_id.index(),
-                        retained_node.unwrap_or(parent_index),
-                    );
-                }
-
-                let mut ancestor = Some(parent_index);
-                while let Some(index) = ancestor {
-                    ancestor = traversal.tree.parent(index);
-                    traversal.tree.update(index, |entry| {
-                        entry.size += file_size;
-                        *entry.entry_count.get_or_insert(0) += entry_count;
-                    });
-                }
-
-                if is_clean && InodeFilter::needs_tracking(&entry, &self.walk_options) {
-                    self.clean_stages
-                        .get_mut(&root_idx)
-                        .expect("candidate has started")
-                        .deferred_inodes
-                        .push((
-                            retained_node.expect("clean retains all entries"),
-                            entry,
-                            file_size,
-                        ));
-                }
-                if self.throttle.as_ref().is_some_and(|t| t.can_update()) {
-                    return Some(false);
-                }
+                return Ok(result);
             }
             TraversalEvent::RootError(root_path, root_idx) => {
                 if let Some(stage) = self.clean_stages.get_mut(&root_idx) {
                     stage.valid = false;
                 }
                 self.stats.io_errors += 1;
-                self.record_error_on_root(traversal, root_idx, &root_path);
+                self.record_error_on_root(traversal, root_idx, &root_path)?;
             }
             TraversalEvent::Finished => {
                 self.throttle = None;
                 let root_size = traversal
                     .tree
                     .data(self.root_idx)
-                    .expect("traversal root exists")
+                    .ok_or(TreeError::InvalidIndex)?
                     .size;
                 self.nodes_by_directory.clear();
                 self.stats.total_bytes = Some(root_size);
                 self.stats.elapsed = Some(self.stats.start.elapsed());
 
-                return Some(true);
+                return Ok(Some(true));
             }
         }
-        None
+        Ok(None)
+    }
+
+    fn integrate_entries(
+        &mut self,
+        traversal: &mut Traversal,
+        mut entries: impl ExactSizeIterator<Item = Result<TraversalEntry, crate::walk::Error>>,
+        root_path: &Path,
+        device_id: u64,
+        root_idx: usize,
+    ) -> Result<Option<bool>, TreeError> {
+        if entries.len() == 0 {
+            return Ok(None);
+        }
+        let mut updates = AncestorUpdates::default();
+        // Worker batches normally contain siblings, so their totals share one ancestor chain.
+        let integrated = entries.try_for_each(|entry| {
+            self.integrate_entry(
+                traversal,
+                entry,
+                root_path,
+                device_id,
+                root_idx,
+                &mut updates,
+            )
+        });
+        updates.flush(&mut traversal.tree)?;
+        integrated?;
+        Ok(self
+            .throttle
+            .as_ref()
+            .is_some_and(|t| t.can_update())
+            .then_some(false))
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keep entry accounting and tree integration together"
+    )]
+    fn integrate_entry(
+        &mut self,
+        traversal: &mut Traversal,
+        entry: Result<TraversalEntry, crate::walk::Error>,
+        root_path: &Path,
+        device_id: u64,
+        root_idx: usize,
+        updates: &mut AncestorUpdates,
+    ) -> Result<(), TreeError> {
+        self.stats.entries_traversed += 1;
+        let is_clean = self.clean_stages.contains_key(&root_idx);
+        let mut data = EntryData::default();
+        let Ok(TraversalEntry(entry)) = entry else {
+            updates.flush(&mut traversal.tree)?;
+            if let Some(stage) = self.clean_stages.get_mut(&root_idx) {
+                stage.valid = false;
+            }
+            self.stats.io_errors += 1;
+            self.record_error_on_root(traversal, root_idx, root_path)?;
+            return Ok(());
+        };
+        let walk_depth = entry.depth;
+        let name = if !self.skip_root && walk_depth == 0 && self.use_root_path {
+            root_path
+        } else {
+            Path::new(&entry.file_name)
+        };
+
+        let mut file_size = 0u128;
+        let mut mtime: SystemTime = UNIX_EPOCH;
+        let mut has_mtime = false;
+        data.is_dir = entry.file_type.is_dir();
+        if let Some(Ok(m)) = &entry.metadata {
+            if self.walk_options.count_hard_links
+                || (is_clean || self.inodes.add(&entry, m))
+                    && (self.walk_options.cross_filesystems
+                        || crossdev::is_same_device(device_id, m))
+            {
+                if self.walk_options.apparent_size {
+                    file_size = u128::from(m.len());
+                } else {
+                    file_size = u128::from(
+                        size_on_disk(
+                            &entry.parent_path,
+                            name,
+                            m,
+                            data.is_dir,
+                            &self.walk_options,
+                            (!is_clean).then_some(&mut self.inodes),
+                        )
+                        .unwrap_or_else(|_| {
+                            self.stats.io_errors += 1;
+                            data.metadata_io_error = true;
+                            0
+                        }),
+                    );
+                }
+            } else {
+                data.entry_count = Some(0);
+            }
+
+            if let Ok(modified) = m.modified() {
+                mtime = modified;
+                has_mtime = true;
+            } else {
+                self.stats.io_errors += 1;
+                data.metadata_io_error = true;
+            }
+        } else {
+            self.stats.io_errors += 1;
+            data.metadata_io_error = true;
+        }
+
+        data.mtime = mtime;
+        data.size = file_size;
+        if data.metadata_io_error
+            && let Some(stage) = self.clean_stages.get_mut(&root_idx)
+        {
+            stage.valid = false;
+        }
+        if data.is_dir {
+            data.entry_count = Some(1);
+        }
+        let entry_count = u64::from(data.is_dir || data.entry_count != Some(0));
+        let preexisting = if self.preexisting_nodes.is_empty() {
+            None
+        } else {
+            self.preexisting_nodes.remove(&entry.path())
+        };
+        if let Some((index, needs_metadata)) = preexisting {
+            updates.flush(&mut traversal.tree)?;
+            if let Some(directory_id) = entry.directory_id {
+                self.set_directory_node(directory_id.index(), index);
+            }
+            if needs_metadata && let Some(mut existing) = traversal.tree.data(index) {
+                existing.size = existing
+                    .size
+                    .checked_add(file_size)
+                    .ok_or(TreeError::MetadataOverflow)?;
+                existing.entry_count = Some(
+                    existing
+                        .entry_count
+                        .unwrap_or(0)
+                        .checked_add(entry_count)
+                        .ok_or(TreeError::MetadataOverflow)?,
+                );
+                if has_mtime {
+                    existing.mtime = data.mtime;
+                }
+                existing.metadata_io_error |= data.metadata_io_error;
+                existing.is_dir = data.is_dir;
+                traversal.tree.try_set_data(index, existing)?;
+
+                if let Some(parent) = traversal.tree.parent(index) {
+                    updates.add(&mut traversal.tree, parent, file_size, entry_count)?;
+                }
+            }
+            return Ok(());
+        }
+        let retain_entry = self.retained_depth.is_none_or(|depth| walk_depth <= depth);
+
+        let parent_index = if walk_depth == 0 {
+            self.integration_root(root_idx)
+        } else {
+            let parent_id = entry
+                .parent_directory_id
+                .expect("non-root entries have a parent directory identifier");
+            if self.skip_root && walk_depth == 1 {
+                self.set_directory_node(parent_id.index(), self.root_idx);
+            }
+            self.nodes_by_directory
+                .get(parent_id.index())
+                .copied()
+                .flatten()
+                .expect("parent entries are emitted before their children")
+        };
+        let mut retained_node = None;
+        if retain_entry {
+            let entry_index = traversal.tree.try_add_child(parent_index, name, data)?;
+            retained_node = Some(entry_index);
+            if walk_depth == 0 {
+                self.root_nodes[root_idx] = Some(entry_index);
+            }
+        }
+        if let Some(directory_id) = entry.directory_id {
+            self.set_directory_node(directory_id.index(), retained_node.unwrap_or(parent_index));
+        }
+
+        updates.add(&mut traversal.tree, parent_index, file_size, entry_count)?;
+
+        if is_clean && InodeFilter::needs_tracking(&entry, &self.walk_options) {
+            self.clean_stages
+                .get_mut(&root_idx)
+                .expect("candidate has started")
+                .deferred_inodes
+                .push((
+                    retained_node.expect("clean retains all entries"),
+                    entry,
+                    file_size,
+                ));
+        }
+        Ok(())
     }
 }
 
@@ -1561,16 +1905,20 @@ impl CleanCandidate {
         })
     }
 
-    fn forward_entry(
+    fn forward_entries(
         &self,
         options: &WalkOptions,
         cwd: &Path,
         index: usize,
-        entry: Result<crate::walk::Entry, crate::walk::Error>,
+        mut entries: Vec<Result<crate::walk::Entry, crate::walk::Error>>,
         tx: &crossbeam::channel::Sender<TraversalEvent>,
     ) -> bool {
-        if self.accepted.load(Ordering::Relaxed) {
-            if let Ok(entry) = &entry {
+        let received = entries.len();
+        entries.retain(|entry| {
+            if !self.accepted.load(Ordering::Relaxed) {
+                return false;
+            }
+            if let Ok(entry) = entry {
                 let entry_path = entry.path();
                 let excluded = options.ignore_dirs.contains(entry_path.as_path())
                     || options.ignore_patterns.as_ref().is_some_and(|patterns| {
@@ -1602,31 +1950,38 @@ impl CleanCandidate {
                         entry_path.display()
                     );
                     self.accepted.store(false, Ordering::Relaxed);
+                    return false;
                 }
             }
-            if self.accepted.load(Ordering::Relaxed) {
-                let failed = entry
-                    .as_ref()
-                    .map_or(true, |entry| !matches!(&entry.metadata, Some(Ok(_))));
-                if failed {
-                    self.accepted.store(false, Ordering::Relaxed);
-                }
-                return tx
-                    .send(TraversalEvent::Entry(
-                        entry.map(TraversalEntry),
-                        Arc::clone(&self.path),
-                        self.device,
-                        index,
-                    ))
-                    .is_ok();
+            if entry
+                .as_ref()
+                .map_or(true, |entry| !matches!(&entry.metadata, Some(Ok(_))))
+            {
+                self.accepted.store(false, Ordering::Relaxed);
             }
+            true
+        });
+        let rejected = received - entries.len();
+        if !entries.is_empty()
+            && tx
+                .send(TraversalEvent::EntryBatch {
+                    entries,
+                    root_path: Arc::clone(&self.path),
+                    device_id: self.device,
+                    root_idx: index,
+                })
+                .is_err()
+        {
+            return false;
         }
         // Rejected candidates can still have jobs in flight. Count them while those jobs drain.
-        tx.send(TraversalEvent::DiscoveryProgress {
-            entries: 1,
-            io_errors: 0,
-        })
-        .is_ok()
+        rejected == 0
+            || tx
+                .send(TraversalEvent::DiscoveryProgress {
+                    entries: rejected as u64,
+                    io_errors: 0,
+                })
+                .is_ok()
     }
 }
 
@@ -1638,11 +1993,12 @@ fn walk_clean_candidates(
 ) {
     std::thread::scope(|scope| {
         // One discovery reader and a shared sizing pool, within the existing I/O thread budget.
-        let (mut roots, walk) = crate::walk::stream_roots(
+        let (mut roots, mut walk) = crate::walk::MultiWalk::prepare(
             options.threads - 1,
             crate::walk::Order::ParentFirst,
             options.metadata_options,
-        );
+        )
+        .stream_roots();
         let (candidate_tx, candidate_rx) = crossbeam::channel::bounded(32);
         // Bound active candidate staging, not just the queue waiting to reach the walker.
         let (slot_tx, slot_rx) = crossbeam::channel::bounded(32);
@@ -1718,7 +2074,20 @@ fn walk_clean_candidates(
         }
         let cwd = std::env::current_dir().unwrap_or_default();
         let mut candidates = HashMap::new();
-        for (index, event) in walk {
+        loop {
+            let (index, event) = match walk.recv(None) {
+                Ok(Some(event)) => event,
+                Ok(None) => break,
+                Err(error) => {
+                    log::error!("Cleanup worker channel stopped: {error}");
+                    let _ = tx.send(TraversalEvent::DiscoveryProgress {
+                        entries: 0,
+                        io_errors: 1,
+                    });
+                    cancelled.store(true, Ordering::Relaxed);
+                    break;
+                }
+            };
             if cancelled.load(Ordering::Relaxed) {
                 break;
             }
@@ -1743,10 +2112,20 @@ fn walk_clean_candidates(
                 break;
             }
             let keep_going = match event {
-                crate::walk::RootEvent::Entry(entry) => {
-                    candidates[&index].forward_entry(options, &cwd, index, entry, tx)
+                RootEvent::Entries(entries) => {
+                    candidates[&index].forward_entries(options, &cwd, index, entries, tx)
                 }
-                crate::walk::RootEvent::Finished => {
+                RootEvent::WorkerFailed(error) => {
+                    let _ = candidates[&index].forward_entries(
+                        options,
+                        &cwd,
+                        index,
+                        vec![Err(error)],
+                        tx,
+                    );
+                    false
+                }
+                RootEvent::Finished => {
                     let candidate = candidates.remove(&index).expect("root has started");
                     let sent = tx
                         .send(TraversalEvent::CandidateFinished(
@@ -1814,17 +2193,22 @@ fn walk_clean_candidate(
         device_id: candidate.device,
     }];
     let cwd = std::env::current_dir().unwrap_or_default();
-    for (_, event) in unfiltered.iter_from_paths(roots, false, crate::walk::Order::ParentFirst) {
+    let (mut walk, _) = unfiltered.walk_from_paths(roots, false, crate::walk::Order::ParentFirst);
+    loop {
         if cancelled.load(Ordering::Relaxed) {
             return false;
         }
-        if let crate::walk::RootEvent::Entry(entry) = event {
-            if !candidate.forward_entry(options, &cwd, index, entry, tx) {
-                return false;
-            }
-            if !candidate.accepted.load(Ordering::Relaxed) {
-                break;
-            }
+        let entries = match walk.recv(None) {
+            Ok(Some((_, RootEvent::Entries(entries)))) => entries,
+            Ok(Some((_, RootEvent::WorkerFailed(error)))) => vec![Err(error)],
+            Ok(None | Some((_, RootEvent::Finished))) => break,
+            Err(error) => vec![Err(io::Error::other(error).into())],
+        };
+        if !candidate.forward_entries(options, &cwd, index, entries, tx) {
+            return false;
+        }
+        if !candidate.accepted.load(Ordering::Relaxed) {
+            break;
         }
     }
     tx.send(TraversalEvent::CandidateFinished(
@@ -1884,6 +2268,74 @@ fn size_on_disk(
 mod tests {
     use super::*;
 
+    #[test]
+    fn traversal_updates_totals_after_each_filtered_worker_batch() {
+        const ENTRIES: usize = 300;
+        const CONTENT: &[u8] = b"data";
+        let directory = tempfile::tempdir().unwrap();
+        for index in 0..ENTRIES {
+            std::fs::write(directory.path().join(index.to_string()), CONTENT).unwrap();
+        }
+        std::fs::write(directory.path().join("excluded"), CONTENT).unwrap();
+        let patterns = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(patterns.path(), "excluded\n").unwrap();
+        let mut options = clean_walk_options();
+        options.ignore_patterns =
+            crate::IgnorePatterns::from_files(&[patterns.path().to_owned()]).unwrap();
+
+        let mut traversal = Traversal::new();
+        let root = directory.path().to_owned();
+        let mut background = BackgroundTraversal::start(
+            traversal.root_index,
+            &options,
+            vec![root.clone()],
+            Some(std::slice::from_ref(&root)),
+            true,
+            false,
+        )
+        .unwrap();
+        let mut total = 0;
+        let mut largest_batch = 0;
+        loop {
+            let event = background
+                .event_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            match &event {
+                TraversalEvent::EntryBatch {
+                    entries,
+                    root_path,
+                    root_idx: 0,
+                    ..
+                } => {
+                    assert_eq!(root_path.as_path(), directory.path());
+                    assert!(entries.iter().all(|entry| {
+                        entry
+                            .as_ref()
+                            .is_ok_and(|entry| entry.file_name != "excluded")
+                    }));
+                    total += entries.len();
+                    largest_batch = largest_batch.max(entries.len());
+                }
+                TraversalEvent::Finished => {}
+                _ => panic!("the traversal must forward worker batches"),
+            }
+            let finished = background
+                .integrate_traversal_event(&mut traversal, event)
+                .unwrap();
+            let root_data = traversal.tree.data(traversal.root_index).unwrap();
+            assert_eq!(root_data.size, (total * CONTENT.len()) as u128);
+            assert_eq!(root_data.entry_count, Some(total as u64));
+            if finished == Some(true) {
+                break;
+            }
+        }
+        assert_eq!(total, ENTRIES);
+        if cfg!(target_os = "linux") {
+            assert_eq!(largest_batch, ENTRIES);
+        }
+    }
+
     fn clean_walk_options() -> WalkOptions {
         WalkOptions {
             threads: 2,
@@ -1920,14 +2372,17 @@ mod tests {
         .unwrap();
         while background
             .integrate_traversal_event(&mut traversal, background.event_rx.recv().unwrap())
+            .unwrap()
             != Some(true)
         {}
 
         for index in 0..2 {
-            background.integrate_traversal_event(
-                &mut traversal,
-                TraversalEvent::CandidateStarted(index, directory.path().to_owned()),
-            );
+            background
+                .integrate_traversal_event(
+                    &mut traversal,
+                    TraversalEvent::CandidateStarted(index, directory.path().to_owned()),
+                )
+                .unwrap();
         }
         for (index, path) in paths[..2].iter().enumerate() {
             for entry in crate::walk::walk(
@@ -1937,30 +2392,36 @@ mod tests {
                 options.metadata_options,
                 |_| true,
             ) {
-                background.integrate_traversal_event(
-                    &mut traversal,
-                    TraversalEvent::Entry(
-                        entry.map(TraversalEntry),
-                        Arc::new(path.clone()),
-                        0,
-                        index,
-                    ),
-                );
+                background
+                    .integrate_traversal_event(
+                        &mut traversal,
+                        TraversalEvent::Entry(
+                            entry.map(TraversalEntry),
+                            Arc::new(path.clone()),
+                            0,
+                            index,
+                        ),
+                    )
+                    .unwrap();
             }
         }
         assert_eq!(traversal.tree.children(traversal.root_index).count(), 0);
         background
-            .integrate_traversal_event(&mut traversal, TraversalEvent::CandidateFinished(1, true));
+            .integrate_traversal_event(&mut traversal, TraversalEvent::CandidateFinished(1, true))
+            .unwrap();
         let fast = background.root_nodes[1].unwrap();
         let payload = traversal.tree.children(fast).next().unwrap();
         assert_eq!(traversal.tree.data(payload).unwrap().size, 7);
         assert_eq!(traversal.tree.children(traversal.root_index).count(), 1);
         background
-            .integrate_traversal_event(&mut traversal, TraversalEvent::CandidateFinished(0, false));
-        background.integrate_traversal_event(
-            &mut traversal,
-            TraversalEvent::CandidateStarted(2, directory.path().to_owned()),
-        );
+            .integrate_traversal_event(&mut traversal, TraversalEvent::CandidateFinished(0, false))
+            .unwrap();
+        background
+            .integrate_traversal_event(
+                &mut traversal,
+                TraversalEvent::CandidateStarted(2, directory.path().to_owned()),
+            )
+            .unwrap();
         for entry in crate::walk::walk(
             &paths[2],
             1,
@@ -1968,13 +2429,21 @@ mod tests {
             options.metadata_options,
             |_| true,
         ) {
-            background.integrate_traversal_event(
-                &mut traversal,
-                TraversalEvent::Entry(entry.map(TraversalEntry), Arc::new(paths[2].clone()), 0, 2),
-            );
+            background
+                .integrate_traversal_event(
+                    &mut traversal,
+                    TraversalEvent::Entry(
+                        entry.map(TraversalEntry),
+                        Arc::new(paths[2].clone()),
+                        0,
+                        2,
+                    ),
+                )
+                .unwrap();
         }
         background
-            .integrate_traversal_event(&mut traversal, TraversalEvent::CandidateFinished(2, true));
+            .integrate_traversal_event(&mut traversal, TraversalEvent::CandidateFinished(2, true))
+            .unwrap();
         let last = background.root_nodes[2].unwrap();
         let payload = traversal.tree.children(last).next().unwrap();
         assert_eq!(
@@ -2016,7 +2485,11 @@ mod tests {
                     .event_rx
                     .recv_timeout(Duration::from_secs(5))
                     .expect("scan makes progress");
-                if background.integrate_traversal_event(&mut traversal, event) == Some(true) {
+                if background
+                    .integrate_traversal_event(&mut traversal, event)
+                    .unwrap()
+                    == Some(true)
+                {
                     break;
                 }
             }
@@ -2055,7 +2528,9 @@ mod tests {
             if matches!(&event, TraversalEvent::CandidateFinished(_, true)) {
                 published += 1;
             }
-            let finished = background.integrate_traversal_event(&mut traversal, event);
+            let finished = background
+                .integrate_traversal_event(&mut traversal, event)
+                .unwrap();
             assert_eq!(
                 traversal.tree.children(traversal.root_index).count(),
                 published,
@@ -2123,6 +2598,7 @@ mod tests {
             .unwrap();
             while background
                 .integrate_traversal_event(&mut traversal, background.event_rx.recv().unwrap())
+                .unwrap()
                 != Some(true)
             {}
             assert_eq!(traversal.clean_search_roots.len(), 2);
@@ -2162,6 +2638,7 @@ mod tests {
             .unwrap();
             while background
                 .integrate_traversal_event(&mut traversal, background.event_rx.recv().unwrap())
+                .unwrap()
                 != Some(true)
             {}
             assert_eq!(traversal.tree.len(), 1, "protect the {marker} worktree");
@@ -2184,6 +2661,7 @@ mod tests {
         .unwrap();
         while background
             .integrate_traversal_event(&mut traversal, background.event_rx.recv().unwrap())
+            .unwrap()
             != Some(true)
         {}
         assert_eq!(traversal.tree.len(), 1);
@@ -2211,6 +2689,7 @@ mod tests {
         .unwrap();
         while background
             .integrate_traversal_event(&mut traversal, background.event_rx.recv().unwrap())
+            .unwrap()
             != Some(true)
         {}
         let roots = traversal
@@ -2252,6 +2731,7 @@ mod tests {
         .unwrap();
         while background
             .integrate_traversal_event(&mut traversal, background.event_rx.recv().unwrap())
+            .unwrap()
             != Some(true)
         {}
         assert_eq!(traversal.tree.len(), 1);
@@ -2284,14 +2764,20 @@ mod tests {
         )
         .unwrap();
 
-        loop {
-            let event = background.event_rx.recv().unwrap();
+        for event in background
+            .event_rx
+            .clone()
+            .into_iter()
+            .flat_map(TraversalEvent::flatten)
+        {
             let is_file = matches!(
                 &event,
                 TraversalEvent::Entry(Ok(TraversalEntry(entry)), _, _, _)
                     if entry.file_name == "file"
             );
-            background.integrate_traversal_event(&mut traversal, event);
+            background
+                .integrate_traversal_event(&mut traversal, event)
+                .unwrap();
             if is_file {
                 let root_size = traversal.tree.data(traversal.root_index).unwrap().size;
                 assert!(
@@ -2310,9 +2796,10 @@ mod tests {
                     nested_size >= 7,
                     "nested directory size should include its 7-byte file, got {nested_size}"
                 );
-                break;
+                return;
             }
         }
+        panic!("traversal ended before emitting nested/file");
     }
 
     #[test]
@@ -2341,6 +2828,7 @@ mod tests {
 
         while !background
             .integrate_traversal_event(&mut traversal, background.event_rx.recv().unwrap())
+            .unwrap()
             .unwrap_or(false)
         {}
 
@@ -2383,6 +2871,7 @@ mod tests {
 
             while !background
                 .integrate_traversal_event(&mut traversal, background.event_rx.recv().unwrap())
+                .unwrap()
                 .unwrap_or(false)
             {}
 
@@ -2429,18 +2918,22 @@ mod tests {
 
         while background.root_nodes[0].is_none() {
             let event = background.event_rx.recv().unwrap();
-            background.integrate_traversal_event(&mut traversal, event);
+            background
+                .integrate_traversal_event(&mut traversal, event)
+                .unwrap();
         }
         let root = background.root_nodes[0].unwrap();
-        background.integrate_traversal_event(
-            &mut traversal,
-            TraversalEvent::Entry(
-                Err(io::Error::other("unreadable descendant").into()),
-                Arc::new(root_path),
-                0,
-                0,
-            ),
-        );
+        background
+            .integrate_traversal_event(
+                &mut traversal,
+                TraversalEvent::Entry(
+                    Err(io::Error::other("unreadable descendant").into()),
+                    Arc::new(root_path),
+                    0,
+                    0,
+                ),
+            )
+            .unwrap();
 
         assert_eq!(background.stats.io_errors, 1);
         assert!(
@@ -2480,6 +2973,7 @@ mod tests {
 
             while !background
                 .integrate_traversal_event(&mut traversal, background.event_rx.recv().unwrap())
+                .unwrap()
                 .unwrap_or(false)
             {}
             traversal.tree.data(traversal.root_index).unwrap().size
@@ -2531,6 +3025,7 @@ mod tests {
 
         while !background
             .integrate_traversal_event(&mut traversal, background.event_rx.recv().unwrap())
+            .unwrap()
             .unwrap_or(false)
         {}
 
@@ -2665,10 +3160,160 @@ mod tests {
         assert!(matches!(tree.attach(child, root), Err(TreeError::Cycle)));
     }
 
+    #[test]
+    fn tree_keeps_sizes_and_times_that_do_not_fit_inline() {
+        let earliest_inline_time = UNIX_EPOCH - Duration::from_nanos(i64::MIN.unsigned_abs());
+        let inline_times = [
+            UNIX_EPOCH,
+            UNIX_EPOCH - Duration::from_nanos(1),
+            UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789),
+            UNIX_EPOCH + Duration::from_nanos(i64::MAX as u64),
+            earliest_inline_time,
+        ];
+        let wide_times = [
+            // One microsecond past the limit, as Windows stores times in 100 ns steps.
+            UNIX_EPOCH + Duration::from_nanos(i64::MAX as u64) + Duration::from_micros(1),
+            earliest_inline_time - Duration::from_micros(1),
+            UNIX_EPOCH + Duration::new(10_000_000_000, 999_999_900),
+        ];
+        let sizes = [0, u128::from(u64::MAX), u128::from(u64::MAX) + 1, u128::MAX];
+
+        let mut tree = Tree::new();
+        let root = tree.add_root("root", EntryData::default());
+        for mtime in inline_times.into_iter().chain(wide_times) {
+            for size in sizes {
+                let data = EntryData {
+                    size,
+                    mtime,
+                    entry_count: Some(u64::MAX),
+                    metadata_io_error: true,
+                    is_dir: true,
+                };
+                let index = tree.add_child(root, "entry", data);
+                assert_eq!(tree.data(index), Some(data), "{size} at {mtime:?}");
+                assert_eq!(tree.size(index), Some(size));
+                let node = tree.node(index).unwrap();
+                assert_eq!(node.has_wide_size(), size > u128::from(u64::MAX));
+                if !node.has_wide_size() {
+                    assert_eq!(u128::from(node.size), size);
+                }
+                assert_eq!(
+                    node.flags & FLAG_WIDE_MTIME != 0,
+                    wide_times.contains(&mtime)
+                );
+            }
+        }
+        assert_eq!(
+            tree.wide.as_ref().unwrap().len(),
+            inline_times.len() * 2 + wide_times.len() * sizes.len(),
+            "only entries that don't fit are stored on the side"
+        );
+
+        assert_eq!(
+            tree.remove_children(root, &tree.children(root).collect()),
+            (inline_times.len() + wide_times.len()) * sizes.len()
+        );
+        assert!(
+            tree.wide.as_ref().unwrap().is_empty(),
+            "removed entries release their wide data"
+        );
+    }
+
+    #[test]
+    fn tree_moves_data_between_inline_and_wide_storage() {
+        let mut tree = Tree::new();
+        let index = tree.add_root("root", EntryData::default());
+        assert!(tree.wide.is_none());
+        let mtime = UNIX_EPOCH + Duration::from_secs(10_000_000_000);
+        assert!(tree.try_update(index, |entry| entry.mtime = mtime).unwrap());
+
+        assert!(
+            tree.try_add_size_and_entry_count(index, u128::from(u64::MAX), 1)
+                .unwrap()
+        );
+        assert!(!tree.node(index).unwrap().has_wide_size());
+        assert_eq!(tree.size(index), Some(u128::from(u64::MAX)));
+        assert!(tree.try_add_size_and_entry_count(index, 2, 2).unwrap());
+        assert!(tree.node(index).unwrap().has_wide_size());
+        assert_eq!(tree.wide.as_ref().unwrap().len(), 1);
+        let data = tree.data(index).unwrap();
+        assert_eq!(data.size, u128::from(u64::MAX) + 2);
+        assert_eq!(data.entry_count, Some(3));
+        assert_eq!(data.mtime, mtime);
+        assert!(tree.try_add_size_and_entry_count(index, 1, 1).unwrap());
+        assert_eq!(tree.data(index).unwrap().size, u128::from(u64::MAX) + 3);
+
+        assert!(tree.try_set_data(index, EntryData::default()).unwrap());
+        assert!(
+            tree.wide.as_ref().unwrap().is_empty(),
+            "data that fits again is stored inline"
+        );
+        assert_eq!(tree.data(index), Some(EntryData::default()));
+
+        let missing = TreeIndex::from(100_usize);
+        assert!(!tree.try_set_data(missing, EntryData::default()).unwrap());
+        assert!(
+            !tree
+                .try_update(missing, |_| panic!("missing entries are not edited"))
+                .unwrap()
+        );
+        assert!(!tree.try_add_size_and_entry_count(missing, 1, 1).unwrap());
+    }
+
+    #[test]
+    fn ancestor_updates_leave_metadata_unchanged_on_overflow() {
+        let mut tree = Tree::new();
+        for (size, count) in [(7, u64::MAX), (u128::MAX, 7)] {
+            let data = EntryData {
+                size,
+                entry_count: Some(count),
+                ..EntryData::default()
+            };
+            let index = tree.add_root("root", data);
+            assert!(matches!(
+                tree.try_add_size_and_entry_count(index, 1, 1),
+                Err(TreeError::MetadataOverflow)
+            ));
+            assert_eq!(tree.data(index), Some(data));
+        }
+    }
+
+    #[test]
+    fn ancestor_updates_propagate_overflow_to_traversal_callers() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut traversal = Traversal::new();
+        traversal
+            .tree
+            .try_update(traversal.root_index, |root| {
+                root.entry_count = Some(u64::MAX);
+            })
+            .unwrap();
+        let mut background = BackgroundTraversal::start(
+            traversal.root_index,
+            &clean_walk_options(),
+            vec![directory.path().to_owned()],
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+        loop {
+            let event = background.event_rx.recv().unwrap();
+            match background.integrate_traversal_event(&mut traversal, event) {
+                Err(error) => {
+                    assert!(matches!(error, TreeError::MetadataOverflow));
+                    break;
+                }
+                Ok(Some(true)) => panic!("the traversal finished without reporting overflow"),
+                Ok(_) => {}
+            }
+        }
+    }
+
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn tree_nodes_and_optional_indices_are_compact() {
-        assert_eq!(std::mem::size_of::<TreeNode>(), 64);
+        assert_eq!(std::mem::size_of::<TreeNode>(), 48);
         assert_eq!(std::mem::size_of::<Option<TreeIndex>>(), 4);
     }
 }

@@ -46,14 +46,20 @@ pub fn stacks(
     .retain_depth(max_depth.or(Some(0)));
     let mut progress = TraversalProgress::new(err);
 
-    while let Ok(event) = background.event_rx.recv() {
+    // Entries are streamed one by one, as each line needs the entry's own size.
+    for event in background
+        .event_rx
+        .clone()
+        .into_iter()
+        .flat_map(TraversalEvent::flatten)
+    {
         let stack = stream.then(|| stack_path(&event)).flatten();
         let size_before = traversal
             .tree
             .data(traversal.root_index)
             .context("traversal root is missing")?
             .size;
-        let finished = background.integrate_traversal_event(&mut traversal, event) == Some(true);
+        let finished = background.integrate_traversal_event(&mut traversal, event)? == Some(true);
         let own_size = traversal
             .tree
             .data(traversal.root_index)
@@ -357,6 +363,7 @@ mod tests {
         .unwrap();
         while background
             .integrate_traversal_event(&mut traversal, background.event_rx.recv().unwrap())
+            .unwrap()
             != Some(true)
         {}
 
