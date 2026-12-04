@@ -1,5 +1,5 @@
 %define name dua
-%define version 3.1.0
+%define version 3.1.1
 %define release 1%{?dist}
 
 Summary: View disk space usage and delete unwanted data, fast.
@@ -73,6 +73,7 @@ install -D -m 644 completions/dua.fish %{buildroot}%{_datadir}/fish/vendor_compl
 %{_datadir}/fish/vendor_completions.d/dua.fish
 
 %changelog
+* Fri Dec 04 2026 - Danie de Jager - 3.1.1-1
 * Thu Dec 03 2026 - Danie de Jager - 3.1.0-1
 * Sun Nov 15 2026 - Danie de Jager - 3.0.3-1
 * Tue Nov 10 2026 - Danie de Jager - 3.0.1-1
