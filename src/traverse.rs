@@ -1258,6 +1258,28 @@ impl BackgroundTraversal {
         skip_root: bool,
         use_root_path: bool,
     ) -> anyhow::Result<BackgroundTraversal> {
+        Self::start_with_initial_directory(
+            root_idx,
+            walk_options,
+            input,
+            pattern_roots,
+            skip_root,
+            use_root_path,
+            None,
+        )
+    }
+
+    /// Start an interactive walk, using relative paths when already inside `initial_directory`.
+    /// A scan of that directory alone filters its immediate children like the initial listing.
+    pub fn start_with_initial_directory(
+        root_idx: TreeIndex,
+        walk_options: &WalkOptions,
+        input: Vec<PathBuf>,
+        pattern_roots: Option<&[PathBuf]>,
+        skip_root: bool,
+        use_root_path: bool,
+        initial_directory: Option<&Path>,
+    ) -> anyhow::Result<BackgroundTraversal> {
         Self::start_inner(
             root_idx,
             walk_options,
@@ -1266,6 +1288,7 @@ impl BackgroundTraversal {
             skip_root,
             use_root_path,
             HashMap::new(),
+            initial_directory,
         )
     }
 
@@ -1302,9 +1325,14 @@ impl BackgroundTraversal {
                 .into_iter()
                 .map(|(path, index, needs_metadata)| (path, (index, needs_metadata)))
                 .collect(),
+            None,
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "walk policy is explicit at each entry point"
+    )]
     fn start_inner(
         root_idx: TreeIndex,
         walk_options: &WalkOptions,
@@ -1313,8 +1341,14 @@ impl BackgroundTraversal {
         skip_root: bool,
         use_root_path: bool,
         preexisting_nodes: HashMap<PathBuf, (TreeIndex, bool)>,
+        initial_directory: Option<&Path>,
     ) -> anyhow::Result<BackgroundTraversal> {
         let num_roots = input.len();
+        let filter_root_children =
+            matches!(input.as_slice(), [root] if initial_directory == Some(root.as_path()));
+        let access_base = initial_directory
+            .filter(|directory| std::env::current_dir().is_ok_and(|cwd| cwd == *directory))
+            .map(Path::to_path_buf);
         let (entry_tx, entry_rx) = crossbeam::channel::bounded(4);
         let pattern_roots = pattern_roots.map(<[PathBuf]>::to_owned);
         std::thread::Builder::new()
@@ -1330,10 +1364,11 @@ impl BackgroundTraversal {
                     );
                     for (root_idx, root_path) in input.into_iter().enumerate() {
                         log::info!("Walking {}", root_path.display());
+                        let path = crate::path_for_access(&root_path, access_base.as_deref());
                         let device_id = if walk_options.cross_filesystems {
                             0
                         } else {
-                            let Ok(device_id) = crossdev::init(&root_path) else {
+                            let Ok(device_id) = crossdev::init(path) else {
                                 if entry_tx
                                     .send(TraversalEvent::RootError(Arc::new(root_path), root_idx))
                                     .is_err()
@@ -1355,7 +1390,7 @@ impl BackgroundTraversal {
                         walk_roots.push(WalkRoot {
                             index: walk_roots.len(),
                             pattern_root,
-                            path: root_path.clone(),
+                            path: path.to_owned(),
                             #[cfg(any(windows, target_os = "macos"))]
                             entry: None,
                             device_id,
@@ -1382,6 +1417,7 @@ impl BackgroundTraversal {
                     let mut walk = walk_options.visit_from_paths(
                         walk_roots,
                         skip_root,
+                        filter_root_children,
                         crate::walk::Order::ParentFirst,
                         {
                             let send_batch = Arc::clone(&send_batch);
@@ -2528,6 +2564,7 @@ mod tests {
                 .path()
                 .join(format!("project-{index}/node_modules"));
             std::fs::create_dir_all(candidate.join("child")).unwrap();
+            std::fs::write(candidate.parent().unwrap().join("package.json"), "{}").unwrap();
             std::fs::write(candidate.join("child/payload"), b"content").unwrap();
             if index % 10 == 0 {
                 std::fs::create_dir(candidate.join("child/.git")).unwrap();
@@ -2576,6 +2613,9 @@ mod tests {
         let bad = directory.path().join("bad/node_modules");
         std::fs::create_dir_all(&good).unwrap();
         std::fs::create_dir_all(bad.join("nested/.git")).unwrap();
+        for candidate in [&good, &bad] {
+            std::fs::write(candidate.parent().unwrap().join("package.json"), "{}").unwrap();
+        }
         std::fs::write(good.join("payload"), b"content").unwrap();
         std::fs::write(bad.join("payload"), b"private").unwrap();
         let mut traversal = Traversal::new();
@@ -2639,6 +2679,7 @@ mod tests {
             ["bad", "first", "second"].map(|name| directory.path().join(name).join("node_modules"));
         for path in &paths {
             std::fs::create_dir_all(path).unwrap();
+            std::fs::write(path.parent().unwrap().join("package.json"), "{}").unwrap();
         }
         std::fs::create_dir_all(paths[0].join("nested/.git")).unwrap();
         let original = paths[0].join("payload");
@@ -2687,6 +2728,7 @@ mod tests {
             let search = directory.path().join("scan");
             let nested = search.join("node_modules/nested");
             std::fs::create_dir_all(&nested).unwrap();
+            std::fs::write(search.join("package.json"), "{}").unwrap();
             std::fs::write(
                 nested.join(marker),
                 format!("gitdir: {}\n", repo.path().display()),
@@ -2741,6 +2783,9 @@ mod tests {
         let good = directory.path().join("b/node_modules");
         std::fs::create_dir_all(bad.join("nested/repo/.git")).unwrap();
         std::fs::create_dir_all(&good).unwrap();
+        for candidate in [&good, &bad] {
+            std::fs::write(candidate.parent().unwrap().join("package.json"), "{}").unwrap();
+        }
         std::fs::write(bad.join("payload"), b"content").unwrap();
         std::fs::hard_link(bad.join("payload"), good.join("payload")).unwrap();
         let mut traversal = Traversal::new();
@@ -2780,6 +2825,7 @@ mod tests {
         let candidate = directory.path().join("node_modules");
         let protected = candidate.join("precious");
         std::fs::create_dir_all(&protected).unwrap();
+        std::fs::write(directory.path().join("package.json"), "{}").unwrap();
         std::fs::write(protected.join("file"), b"keep").unwrap();
         let mut options = clean_walk_options();
         options

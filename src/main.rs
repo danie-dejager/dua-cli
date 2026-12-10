@@ -189,7 +189,9 @@ fn main() -> Result<()> {
             let snapshot = import.as_deref().map(read_snapshot_file).transpose()?;
             let snapshot_load_duration = snapshot_load_start.map(|start| start.elapsed());
             let read_only = snapshot.is_some();
-            let (input_paths, initial_traversal, walk_options, root_path) =
+            let implicit_starting_directory =
+                !read_only && clean_depth.is_none() && traversal.scan.input.is_empty();
+            let (input_paths, initial_traversal, walk_options, open_root) =
                 if let Some(snapshot) = snapshot {
                     let input_paths = snapshot
                         .roots
@@ -207,29 +209,20 @@ fn main() -> Result<()> {
                         input_paths,
                         snapshot.traversal,
                         snapshot_walk_options(),
-                        None,
+                        true,
                     )
                 } else {
                     let mut walk_options = walk_options_from(&traversal.scan)?;
-                    let (input_paths, root_path) = if clean_depth.is_some() {
-                        (clean_input_paths(traversal.scan.input)?, None)
+                    let (input_paths, open_root) = if clean_depth.is_some() {
+                        (clean_input_paths(traversal.scan.input)?, false)
                     } else {
-                        let has_complete_root = traversal.scan.input.is_empty()
-                            || traversal.scan.input.len() == 1 && traversal.scan.input[0].is_dir();
-                        let (input_paths, expanded_root) =
-                            extract_paths_maybe_set_cwd(traversal.scan.input, &mut walk_options)?;
-                        (
-                            input_paths,
-                            has_complete_root
-                                .then(|| expanded_root.map_or_else(std::env::current_dir, Ok))
-                                .transpose()?,
-                        )
+                        interactive_input_paths(traversal.scan.input, &mut walk_options)?
                     };
                     (
                         input_paths,
                         dua::traverse::Traversal::new(),
                         walk_options,
-                        root_path,
+                        open_root,
                     )
                 };
 
@@ -268,11 +261,12 @@ fn main() -> Result<()> {
                 byte_format,
                 !no_entry_check,
                 input_paths,
-                root_path,
+                open_root,
                 config,
                 initial_traversal,
                 snapshot_load_duration,
             )?;
+            app.state.implicit_starting_directory = implicit_starting_directory;
             if let Some(depth) = clean_depth {
                 app.traverse_clean(depth)?;
             } else if let Some(path) = export {
@@ -442,14 +436,18 @@ fn main() -> Result<()> {
                     let byte_format = traversal.byte_format(&config);
                     let out_supports_colors = stdout.is_terminal();
                     if let Some(depth) = depth {
-                        dua::aggregate_tree_from_replay(
-                            (stdout.lock(), out_supports_colors),
+                        // Batch tree output before sending it to line-buffered stdout.
+                        let mut out = io::BufWriter::new(stdout.lock());
+                        let result = dua::aggregate_tree_from_replay(
+                            (&mut out, out_supports_colors),
                             &mut replay,
                             byte_format,
                             depth.saturating_sub(1),
                             !no_total,
                             !no_sort,
-                        )?
+                        )?;
+                        out.flush()?;
+                        result
                     } else {
                         dua::aggregate_replay(
                             (stdout.lock(), out_supports_colors),
@@ -468,8 +466,9 @@ fn main() -> Result<()> {
                             extract_paths_maybe_set_cwd(traversal.scan.input, &mut walk_options)?;
                         let stdout = io::stdout();
                         let out_supports_colors = stdout.is_terminal();
-                        dua::aggregate_tree(
-                            (stdout.lock(), out_supports_colors),
+                        let mut out = io::BufWriter::new(stdout.lock());
+                        let result = dua::aggregate_tree(
+                            (&mut out, out_supports_colors),
                             stderr_if_tty(),
                             walk_options,
                             byte_format,
@@ -477,7 +476,9 @@ fn main() -> Result<()> {
                             depth.saturating_sub(1),
                             !no_total,
                             !no_sort,
-                        )?
+                        )?;
+                        out.flush()?;
+                        result
                     } else {
                         let config = dua::Config::load()?;
                         let byte_format = traversal.byte_format(&config);
@@ -886,6 +887,29 @@ fn extract_paths_maybe_set_cwd(
         .filter(|path| !paths_were_expanded || !walk_options.is_ignored_directory(path, base_dir))
         .collect();
     Ok((paths, expanded_root))
+}
+
+#[cfg(feature = "tui-crossplatform")]
+fn interactive_input_paths(
+    paths: Vec<PathBuf>,
+    walk_options: &mut dua::WalkOptions,
+) -> io::Result<(Vec<PathBuf>, bool)> {
+    let root = match paths.as_slice() {
+        [] => std::env::current_dir()?,
+        [path] if path.is_dir() => {
+            let base_dir = set_current_dir(path)?;
+            let root = base_dir
+                .as_ref()
+                .map_or_else(std::env::current_dir, |path| Ok(path.clone()))?;
+            walk_options.base_dir = base_dir;
+            root
+        }
+        _ => {
+            let (paths, _) = extract_paths_maybe_set_cwd(paths, walk_options)?;
+            return Ok((paths, false));
+        }
+    };
+    Ok((vec![root], true))
 }
 
 #[cfg(feature = "tui-crossplatform")]
@@ -1386,6 +1410,17 @@ mod tests {
         assert_eq!(paths, vec![deep.join("file.txt")]);
         // Traversals resolve ignore patterns against the expanded directory.
         assert_eq!(options.base_dir.as_deref(), Some(deep.as_path()));
+
+        #[cfg(feature = "tui-crossplatform")]
+        {
+            let mut options = super::walk_options_from(&scan_args()).unwrap();
+            let (paths, open_root) =
+                super::interactive_input_paths(vec![deep.clone()], &mut options).unwrap();
+            assert_eq!(paths, vec![deep.clone()]);
+            assert!(open_root);
+            assert_eq!(options.base_dir.as_deref(), Some(deep.as_path()));
+            assert_eq!(std::env::current_dir().unwrap(), cwd);
+        }
 
         let mut aggregate_options = super::walk_options_from(&scan_args()).unwrap();
         let super::AggregateInputs::Paths(aggregate_paths) =
